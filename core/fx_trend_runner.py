@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from core import fx_cost_report
 from core.fx_trend_analytics import flip_analysis, running_stats, signal_levels, strength
 from core.fx_trend_broker import Broker, Position
 from core.fx_trend_journal import Journal
@@ -46,6 +47,7 @@ from strategy.fx_trend import (
 logger = logging.getLogger("fx_trend_runner")
 
 TRADE_SYNC_SECONDS = 300
+COST_REPORT_SECONDS = 3600
 
 
 @dataclass
@@ -110,6 +112,10 @@ class FxTrendRunner:
         self.base = Path(base_dir)
         self.journal = journal if journal is not None else Journal(self.base / cfg.journal_file)
         self._last_trade_sync: datetime | None = None
+        self._last_cost_report: datetime | None = None
+        self.cost_model = None               # the backtest's cost assumptions (BtConfig)
+        if hasattr(broker, "on_execution"):
+            broker.on_execution = self.journal.add_execution
         self._halted = False
         self._blocked: str | None = None
         self.entry_hold: str | None = None   # why new entries are on hold (exits still run)
@@ -203,6 +209,18 @@ class FxTrendRunner:
                           f"| total made {r['cum_pnl']:+.2f} | win rate {r['win_rate_pct']:.1f}% "
                           f"({r['wins']}/{r['n']})")
 
+    def update_cost_report(self, now: datetime) -> None:
+        """Real costs vs backtest assumptions, refreshed hourly. Never disturbs trading."""
+        if not hasattr(self.broker, "cost_data"):
+            return
+        if self._last_cost_report and (now - self._last_cost_report).total_seconds() < COST_REPORT_SECONDS:
+            return
+        self._last_cost_report = now
+        try:
+            fx_cost_report.write(fx_cost_report.generate(self.broker, self.journal, self.cost_model, now), self.base)
+        except Exception:
+            logger.warning("cost report not updated", exc_info=True)
+
     def tick(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(timezone.utc)
         try:
@@ -212,7 +230,9 @@ class FxTrendRunner:
         except Exception:
             logger.exception("snapshot failed")
         self.sync_trades(now)          # handles its own errors
-        return self.run_once(now)
+        result = self.run_once(now)
+        self.update_cost_report(now)   # after run_once, so this cycle's fills are included
+        return result
 
     def _write_candles(self, inds: dict, n: int = 150) -> None:
         """Recent daily OHLC + SMA per pair for the dashboard's candlestick charts."""

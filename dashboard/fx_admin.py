@@ -184,6 +184,10 @@ def create_app(root: Path | str = ROOT, token: str | None = None) -> FastAPI:
                           "spark": [b["c"] for b in bars[-30:]]})
         return {"watch": watch}
 
+    @app.get("/api/costs", dependencies=protected)
+    def costs():
+        return _read_json(root / "data" / "fx_trend_costs.json", {}) or {}
+
     @app.get("/api/analysis", dependencies=protected)
     def analysis():
         return performance(journal.trades(5000), journal.equity_series(5000))

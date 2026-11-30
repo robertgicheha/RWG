@@ -50,6 +50,12 @@ fx_trend:
     max_spread_pips: 3.0
     max_lots_per_order: 1.0
 
+  costs:
+    # Broker costs used by the backtest, retraining and the cost report.
+    # 0.29 = average measured on 5 Fusion Markets demo fills (2026-11-27). Whole-cent rounding
+    # on tiny lots makes it rough: check it against the Costs report as fills accumulate.
+    commission_pips: 0.29       # per fill, each side
+
   autotrain:
     # Monthly retraining. It can swap the entry/exit settings above (never risk_pct, the loss
     # limits or the pairs). A replacement must make money on data it was NOT picked on, also at

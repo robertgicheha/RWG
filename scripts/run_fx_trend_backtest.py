@@ -83,6 +83,7 @@ def live_settings(path: Path) -> tuple[dict, dict]:
     """(strategy params, risk settings for BtConfig) exactly as the live bot reads them."""
     y = yaml.safe_load(path.read_text(encoding="utf-8"))["fx_trend"]
     risk = {k: v for k, v in y["risk"].items() if k in {f.name for f in fields(BtConfig)}}
+    risk.update(y.get("costs") or {})
     return dict(y["strategy"]), risk
 
 

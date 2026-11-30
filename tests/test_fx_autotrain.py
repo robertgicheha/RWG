@@ -128,3 +128,11 @@ def test_failed_close_keeps_kill_switch_running(tmp_path):
     (tmp_path / "data").mkdir()
     (tmp_path / "data/fx_trend.KILL").write_text("x")
     assert runner(tmp_path, b).run_once(NOW)["skipped"] == "kill_incomplete"
+
+
+def test_changed_costs_make_the_old_decision_due_again(tmp_path):
+    t, rn, _, _ = make(tmp_path)
+    t.poll(NOW)
+    assert not t._due(NOW + timedelta(days=1))
+    changed = AutoTrainer(rn, t.cfg, BtConfig(commission_pips=0.3))
+    assert changed._due(NOW + timedelta(days=1))

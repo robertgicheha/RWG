@@ -7,8 +7,9 @@ fills at the open, not at the stop). A position stopped out intrabar is not
 re-entered on the same bar.
 
 Costs modelled: spread (per pair, in pips, paid half on each side), slippage
-(pips, always against you, also on stop fills) and swap (bps of notional per
-day held; default is a flat COST, i.e. carry is not credited).
+(pips, always against you, also on stop fills), commission (pips per side, set
+it to your broker's) and swap (bps of notional per day held; default is a flat
+COST, i.e. carry is not credited).
 
 Risk controls modelled: risk_pct sizing from the ATR stop, leverage cap per
 position, max concurrent positions, max net exposure per single currency,
@@ -56,6 +57,7 @@ class BtConfig:
     initial_equity: float = 10_000.0
     reinvest_pct: float = 100.0          # % of profit above initial equity that is reinvested in sizing
     slippage_pips: float = 0.3
+    commission_pips: float = 0.0         # broker commission per fill (each side), as pips
     swap_bps_per_day: float = 0.3        # cost, per day per notional (calendar days held)
     spread_pips: dict = field(default_factory=lambda: dict(DEFAULT_SPREAD_PIPS))
     default_spread_pips: float = 1.5
@@ -115,6 +117,9 @@ def run_backtest(frames: dict[str, pd.DataFrame], p: TrendParams = TrendParams()
     if not dates:
         return {"equity": pd.Series(dtype=float), "trades": [], "stats": {"n_trades": 0}}
 
+    def commission(pair: str, notional: float, price: float) -> float:
+        return notional * cfg.commission_pips * pip_size(pair) / price
+
     cash = cfg.initial_equity
     pos: dict[str, dict] = {}
     pending: dict[str, int] = {}          # signal from previous close, per pair
@@ -142,8 +147,9 @@ def run_backtest(frames: dict[str, pd.DataFrame], p: TrendParams = TrendParams()
         ps = pos.pop(pair)
         px = _fill(price, -ps["side"], pair, cfg)
         gross = ps["notional"] * ps["side"] * (px / ps["entry"] - 1.0)
-        cash += gross  # swap was already debited from cash day by day
-        net_pnl = gross - ps["swap_total"]
+        exit_fee = commission(pair, ps["notional"], px)
+        cash += gross - exit_fee  # swap and the entry commission were already debited
+        net_pnl = gross - exit_fee - ps["entry_fee"] - ps["swap_total"]
         if net_pnl < 0:
             last_loss_close[pair] = date
             streak, last_any_loss = streak + 1, date
@@ -231,7 +237,9 @@ def run_backtest(frames: dict[str, pd.DataFrame], p: TrendParams = TrendParams()
                 if notional <= 0:
                     continue
                 pos[pair] = dict(side=want, entry=entry, stop=stop, notional=notional,
-                                 entry_time=date, equity_at_entry=eq, swap_total=0.0, bars_held=0)
+                                 entry_time=date, equity_at_entry=eq, swap_total=0.0, bars_held=0,
+                                 entry_fee=commission(pair, notional, entry))
+                cash -= pos[pair]["entry_fee"]
                 for c, s in legs.items():
                     net[c] = net.get(c, 0) + s
                 if check_stop(pair, date):   # the entry bar itself can hit the new stop

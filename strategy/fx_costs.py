@@ -6,7 +6,7 @@ Three costs, each compared on exactly the same trades:
              (half the spread + slippage). Needs the quote the bot records at send
              time, so orders sent before that was added cannot be measured.
   stops      broker-side stop-loss fills: how far past the stop level they filled.
-  commission commission + fees. The backtest assumes none.
+  commission commission + fees, against the backtest's commission_pips.
   overnight  swap per calendar night held. Positive numbers are a cost.
 
 Sign convention everywhere: positive = costs you money.
@@ -142,8 +142,9 @@ def build_report(fills: list[dict], executions: list[dict], open_positions: list
                    sum(_money(a, f) for f, _, a in stops) if stops else None),
         _component("Commission and fees", "pips per fill", len(usable), MIN_COMMISSION_FILLS,
                    _mean(_to_pips(-(f["commission"] + f["fee"]), f) for f in usable),
-                   0.0 if usable else None,
-                   commission_money if usable else None, 0.0 if usable else None),
+                   model.commission_pips if usable else None,
+                   commission_money if usable else None,
+                   sum(_money(model.commission_pips, f) for f in usable) if usable else None),
         _component("Overnight swap", "bps of position per night", nights, MIN_NIGHTS,
                    swap_money / exposure * 1e4 if exposure else None,
                    model.swap_bps_per_day if exposure else None,
@@ -180,13 +181,12 @@ def build_report(fills: list[dict], executions: list[dict], open_positions: list
             _mean(c - _half_spread(f["pair"], model) for f, c, _, _ in price), 3)),
         "fills": rows[::-1],
         "assumptions": {"slippage_pips": model.slippage_pips, "swap_bps_per_day": model.swap_bps_per_day,
-                        "commission": 0.0},
+                        "commission_pips": model.commission_pips},
     }
 
 
 def measured_model(report: dict, model: BtConfig | None = None) -> tuple[BtConfig, list[str]]:
-    """The backtest's costs with measured values swapped in wherever there is ENOUGH data.
-    Commission is added as extra pips per fill, which costs the same as charging it."""
+    """The backtest's costs with measured values swapped in wherever there is ENOUGH data."""
     from dataclasses import replace
     model = model or BtConfig()
     price, _, commission, swap = report["components"]
@@ -194,14 +194,15 @@ def measured_model(report: dict, model: BtConfig | None = None) -> tuple[BtConfi
     if price["enough"]:
         slippage = report["price_slippage_pips"]
         used.append(f"spread and slippage ({price['n']} fills)")
+    fee_pips = model.commission_pips
     if commission["enough"]:
-        slippage += commission["actual"]
+        fee_pips = commission["actual"]
         used.append(f"commission {commission['actual']} pips per fill ({commission['n']} fills)")
     bps = model.swap_bps_per_day
     if swap["enough"]:
         bps = swap["actual"]
         used.append(f"swap {bps} bps per night ({swap['n']} nights)")
-    return replace(model, slippage_pips=slippage, swap_bps_per_day=bps), used
+    return replace(model, slippage_pips=slippage, commission_pips=fee_pips, swap_bps_per_day=bps), used
 
 
 def to_markdown(r: dict) -> str:

@@ -66,6 +66,7 @@ class MT5Broker:
         self.magic, self.suffix, self.deviation = magic, suffix, deviation
         self.terminal_path = terminal_path   # pin to one terminal64.exe when several are installed
         self.login, self.password, self.server = login, password, server
+        self.on_execution = None             # set by the runner to record send-time quotes
 
     # -- helpers -----------------------------------------------------------
     def _sym(self, pair: str) -> str:
@@ -81,6 +82,19 @@ class MT5Broker:
         if info.filling_mode & 2:
             return mt5.ORDER_FILLING_IOC
         return mt5.ORDER_FILLING_RETURN
+
+    def _record(self, mt5, res, kind: str, pair: str, side: int, tick) -> None:
+        """Save the quote an order was sent against. Must never disturb trading."""
+        if not self.on_execution:
+            return
+        try:
+            today = mt5.copy_rates_from_pos(self._sym(pair), mt5.TIMEFRAME_D1, 0, 1)
+            self.on_execution({
+                "order": int(res.order), "kind": kind, "pair": pair, "side": side,
+                "bid": float(tick.bid), "ask": float(tick.ask),
+                "day_open": float(today[0]["open"]) if today is not None and len(today) else None})
+        except Exception:
+            logger.exception("could not record execution quote for %s", pair)
 
     # -- Broker surface ----------------------------------------------------
     def connect(self, attempts: int = 6, wait_s: float = 15.0, timeout_ms: int = 30_000) -> bool:
@@ -187,6 +201,56 @@ class MT5Broker:
             })
         return out
 
+    def cost_data(self, since: datetime) -> dict:
+        """Every fill belonging to positions this bot opened, plus swap on the open ones.
+        `notional` is in account currency at TODAY's conversion rate."""
+        from datetime import timedelta
+        mt5 = get_mt5()
+        deals = mt5.history_deals_get(since, datetime.now(timezone.utc) + timedelta(days=1))
+        if deals is None:
+            raise RuntimeError(f"trade history unreadable: {mt5.last_error()}")
+        ours = {d.position_id for d in deals
+                if d.position_id and d.entry == mt5.DEAL_ENTRY_IN and d.magic == self.magic}
+        infos: dict = {}
+
+        def info(symbol):
+            if symbol not in infos:
+                mt5.symbol_select(symbol, True)
+                infos[symbol] = mt5.symbol_info(symbol)
+            return infos[symbol]
+
+        def notional(i, volume, price):
+            return volume * price / i.trade_tick_size * i.trade_tick_value if i and i.trade_tick_size else 0.0
+
+        fills = []
+        for d in deals:
+            if d.position_id not in ours:
+                continue
+            i = info(d.symbol)
+            fills.append({
+                "order": int(d.order), "position_id": int(d.position_id), "pair": self._pair(d.symbol),
+                "side": 1 if d.type == mt5.DEAL_TYPE_BUY else -1,
+                "is_entry": d.entry == mt5.DEAL_ENTRY_IN,
+                "is_stop": d.reason == getattr(mt5, "DEAL_REASON_SL", 4),
+                "volume": float(d.volume), "price": float(d.price),
+                "pip": (i.point * 10 if i.digits in (3, 5) else i.point) if i else 0.0,
+                "notional": notional(i, d.volume, d.price),
+                "commission": float(d.commission), "swap": float(d.swap),
+                "fee": float(getattr(d, "fee", 0.0) or 0.0), "time": int(d.time), "comment": d.comment or ""})
+        open_positions, server_now = [], 0
+        for p in mt5.positions_get() or ():
+            if p.magic != self.magic:
+                continue
+            tick = mt5.symbol_info_tick(p.symbol)
+            if tick:
+                server_now = max(server_now, int(tick.time))     # broker server time, like deal times
+            open_positions.append({"position_id": int(p.ticket), "swap": float(p.swap),
+                                   "time": int(p.time),
+                                   "notional": notional(info(p.symbol), p.volume, p.price_open)})
+        if not server_now and fills:
+            server_now = max(f["time"] for f in fills)
+        return {"fills": fills, "open_positions": open_positions, "server_now": server_now}
+
     def daily_bars(self, pair: str, n: int) -> pd.DataFrame:
         """CLOSED daily bars only: start_pos=1 skips the still-forming bar."""
         mt5 = get_mt5()
@@ -261,6 +325,7 @@ class MT5Broker:
         if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
             logger.error("order_send failed %s %s: %s", sym, side, getattr(res, "comment", res))
             return None
+        self._record(mt5, res, "open", pair, side, tick)
         return int(getattr(res, "order", 0) or 0)
 
     def close(self, pos: Position) -> bool:
@@ -278,7 +343,9 @@ class MT5Broker:
         }
         res = mt5.order_send(req)
         ok = res is not None and res.retcode == mt5.TRADE_RETCODE_DONE
-        if not ok:
+        if ok:
+            self._record(mt5, res, "close", pos.pair, -pos.side, tick)
+        else:
             logger.error("close failed %s #%s: %s", sym, pos.ticket, getattr(res, "comment", res))
         return ok
 

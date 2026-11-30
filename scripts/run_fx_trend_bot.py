@@ -165,7 +165,9 @@ def main():
     auto = dict(y.get("autotrain") or {})
     gates = TrainSettings(**auto.pop("gates", {}))
     bt_risk = {k: v for k, v in rk.items() if k in {f.name for f in fields(BtConfig)}}
-    trainer = AutoTrainer(runner, AutoTrainConfig(settings=gates, **auto), BtConfig(**bt_risk),
+    bt = BtConfig(**bt_risk, **(y.get("costs") or {}))
+    runner.cost_model = bt
+    trainer = AutoTrainer(runner, AutoTrainConfig(settings=gates, **auto), bt,
                           background=not args.once)
     msg = f"started ({'DRY-RUN' if cfg.dry_run else 'ORDERS ENABLED'}), pairs={cfg.pairs}"
     log.info(msg)

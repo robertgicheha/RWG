@@ -92,13 +92,19 @@ class AutoTrainer:
         self._apply()
         self._say(f"now trading: {label(self.runner.cfg.params)}")
 
+    def _assumptions(self) -> dict:
+        """What a decision was judged with. If this changes, the decision is out of date."""
+        costs = {k: getattr(self.bt, k) for k in ("slippage_pips", "commission_pips", "swap_bps_per_day")}
+        return json.loads(json.dumps({**costs, "gates": asdict(self.cfg.settings)}))
+
     def _due(self, now: datetime) -> bool:
         def since(key):
             return now - datetime.fromisoformat(self.model[key]) if self.model.get(key) else None
         failed, done = since("failed_at"), since("trained_at")
         if failed is not None and failed < timedelta(hours=self.cfg.retry_hours):
             return False
-        return done is None or done >= timedelta(days=self.cfg.every_days)
+        return (done is None or done >= timedelta(days=self.cfg.every_days)
+                or self.model.get("assumptions") != self._assumptions())
 
     def _may_promote(self, now: datetime) -> bool:
         changed = self.model.get("changed_at")
@@ -142,6 +148,7 @@ class AutoTrainer:
             return
         decision = result["decision"]
         self.model.update(trained_at=now.isoformat(timespec="seconds"), failed_at=None,
+                          assumptions=self._assumptions(),
                           reason=result["reason"], report=result, proposal=None, pending=None,
                           no_edge=decision == "no_edge")
         if decision == "promote":

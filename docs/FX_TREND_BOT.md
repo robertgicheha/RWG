@@ -39,6 +39,7 @@ Every 30 days the running bot downloads daily history and:
 
 On a real-money account with orders on, promotion is only a proposal unless `auto_apply_live: true`.
 Results: `data/fx_trend_model.json`, the dashboard events list and `fx_trend.log`.
+It also retrains at the next start after the cost assumptions or gates change.
 A failed run changes nothing and is retried after 24 hours. To retrain now, delete the model file
 and restart (this also forgets any adopted settings). Editing `strategy:` also discards them.
 
@@ -85,6 +86,21 @@ and restart (this also forgets any adopted settings). Editing `strategy:` also d
    `python scripts/run_fx_trend_bot.py` (dry-run) / `--send-orders` (demo accounts only).
 4. After 2-3 months of demo results that match the backtest, consider live:
    `--send-orders --allow-live --i-understand-the-risk` (CLI only; the dashboard cannot do this).
+
+## Real costs vs the backtest (dashboard: Costs tab)
+The running bot rewrites `data/fx_trend_costs.md` and `.json` every hour. By hand (read-only):
+`python scripts/fx_cost_report.py`, add `--backtest` to rerun the backtest with measured costs
+(the hourly refresh drops that section again).
+
+| Cost | Source | Backtest assumes | Judged after |
+|---|---|---|---|
+| Spread + slippage | fill vs the quote recorded when the order was sent | table spread / 2 + 0.3 pip | 30 fills |
+| Stop-loss fills | fill vs the stop level in the deal comment | table spread / 2 + 0.3 pip | 10 fills |
+| Commission and fees | MT5 deal history | `costs.commission_pips` (0.29 per fill) | 5 fills |
+| Overnight swap | MT5 deal history and open positions | 0.3 bps per night | 100 position-nights |
+
+Orders sent before quote recording existed have no spread/slippage figure. The retrainer still
+uses the assumed costs; the report does not change them.
 
 ## Control files (in `data/`)
 `fx_trend.STOP` graceful exit, positions stay open. `fx_trend.KILL` flatten this bot's positions, then exit

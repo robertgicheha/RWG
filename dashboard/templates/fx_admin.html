@@ -187,6 +187,8 @@ button.danger{border-color:var(--bad);color:var(--bad)}button.ok{border-color:va
 
 <section id="t-backtest"><div id="bt"></div></section>
 
+<section id="t-costs"><div id="costs"></div></section>
+
 <section id="t-logs"><div class="card">
   <div class="row">
     <select id="lg-file"><option value="errors">Error log (WARNING+)</option><option value="bot">Bot log (INFO+)</option><option value="console">Console (stdout/stderr)</option></select>
@@ -245,7 +247,7 @@ const ICONS = {
 function icon(n){ return '<svg class="i" viewBox="0 0 24 24">'+(ICONS[n]||"")+'</svg>'; }
 function paintIcons(root=document){ root.querySelectorAll("[data-i]").forEach(e => { if (!e.dataset.done) { e.innerHTML = icon(e.dataset.i); e.dataset.done = 1; if (e.classList.contains("logo")) e.firstChild.style.cssText="width:18px;height:18px"; } }); }
 const TABS = [["overview","Overview","chart"],["positions","Positions","layers"],["trades","Trades","check"],["signals","Signals","signal"],
-  ["analysis","Analysis","bars"],["predictive","Predictive","compass"],["backtest","Backtest","scale"],["logs","Logs","list"],["control","Control","power"],["config","Config","cog"]];
+  ["analysis","Analysis","bars"],["predictive","Predictive","compass"],["backtest","Backtest","scale"],["costs","Costs","coins"],["logs","Logs","list"],["control","Control","power"],["config","Config","cog"]];
 let TOKEN = sessionStorage.getItem("fxtok") || "", TAB = "overview", TIMER = null, SELPAIR = null;
 
 // ---------- helpers ----------
@@ -585,6 +587,23 @@ async function rBacktest() {
   }
   paintIcons(box);
 }
+async function rCosts() {
+  const d = await api("/api/costs"), box = $("#costs"); box.replaceChildren();
+  if (!d.generated) { box.append(el("div",{class:"card"},el("p",{class:"mute",text:"No cost report yet. The running bot writes one every hour, or run: python scripts/fx_cost_report.py"}))); return; }
+  const dash = v => v==null ? "-" : v;
+  const card = (title, body, note) => el("div",{class:"card",style:"margin-bottom:12px"},[el("h3",{text:title}),el("div",{class:"scroll"},body),note?el("p",{class:"note",text:note}):null]);
+  box.append(el("div",{class:"banner"},[ico("alert"),d.verdict]));
+  box.append(card("Real costs vs backtest assumptions (positive = costs money)", table([
+    {h:"Cost",f:r=>r.name},{h:"Actual",f:r=>dash(r.actual)},{h:"Assumed",f:r=>dash(r.assumed)},{h:"Unit",f:r=>r.unit},{h:"Sample",f:r=>r.n+" (need "+r.needed+")"},
+    {h:"Actual money",f:r=>dash(r.actual_money)},{h:"Assumed money",f:r=>dash(r.assumed_money)},{h:"Status",f:r=>r.status}], d.components),
+    "Report generated "+when(d.generated)+" UTC from "+(d.server||"-")+". Money in "+(d.currency||"account currency")+" at current exchange rates. Demo costs can differ from a real-money account."));
+  if (d.spreads.length) box.append(card("Spread when orders were sent (pips)", table([
+    {h:"Pair",f:r=>r.pair},{h:"Orders",f:r=>r.n},{h:"Average",f:r=>r.actual_pips},{h:"Widest",f:r=>r.max_pips},{h:"Assumed",f:r=>r.assumed_pips}], d.spreads)));
+  box.append(card("Latest fills (broker server time)", table([
+    {h:"Time",f:r=>r.time},{h:"Pair",f:r=>r.pair},{h:"Order",f:r=>r.action+" "+(r.side>0?"buy":"sell")},{h:"Lots",f:r=>r.volume},{h:"Price",f:r=>r.price},
+    {h:"Spread + slippage (pips)",f:r=>dash(r.price_cost_pips)},{h:"Past stop (pips)",f:r=>dash(r.past_stop_pips)},{h:"Commission (pips)",f:r=>dash(r.commission_pips)}], d.fills.slice(0,100)),
+    "A dash means it could not be measured, for example an order sent before quote recording started."));
+}
 async function rLogs() {
   const q = new URLSearchParams({file:$("#lg-file").value, lines:$("#lg-n").value, q:$("#lg-q").value, level:$("#lg-level").value});
   const d = await api("/api/logs?"+q), out = $("#lg-out"), atBottom = out.scrollHeight-out.scrollTop-out.clientHeight < 40;
@@ -600,7 +619,7 @@ async function rControl() {
 }
 async function rConfig() { $("#cfg").textContent = (await api("/api/config")).yaml || "(config/fx_trend.yaml not found)"; }
 
-const RENDER = {overview:rOverview,positions:rPositions,trades:rTrades,signals:rSignals,analysis:rAnalysis,predictive:rPredictive,backtest:rBacktest,logs:rLogs,control:rControl,config:rConfig};
+const RENDER = {overview:rOverview,positions:rPositions,trades:rTrades,signals:rSignals,analysis:rAnalysis,predictive:rPredictive,backtest:rBacktest,costs:rCosts,logs:rLogs,control:rControl,config:rConfig};
 async function refresh() {
   try { if (TAB==="overview") await rOverview(); else { await rOverview(); await RENDER[TAB](); } paintIcons(); $("#p-ref").textContent = "updated "+new Date().toLocaleTimeString(); }
   catch (e) { if (e.message!=="auth") $("#p-ref").textContent = "error: "+e.message; }
