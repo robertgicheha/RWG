@@ -20,6 +20,10 @@ from core.mt5_client import get_mt5
 logger = logging.getLogger("fx_trend_broker")
 
 
+class BrokerUnavailable(RuntimeError):
+    """MT5 could not answer. Never treat this as "no positions" or "no trades"."""
+
+
 @dataclass
 class Position:
     ticket: int
@@ -120,6 +124,30 @@ class MT5Broker:
                 _time.sleep(wait_s)
         return False
 
+    def ensure_connected(self) -> bool:
+        """True if the terminal is online and on our account. Otherwise try once to
+        re-attach (terminal restarted, updated or logged into another account)."""
+        try:
+            mt5 = get_mt5()
+            term, acct = mt5.terminal_info(), mt5.account_info()
+            if term and acct and (not self.login or acct.login == self.login):
+                return bool(getattr(term, "connected", True))  # offline: the terminal reconnects itself
+        except Exception as e:
+            logger.warning("MT5 connection check failed: %s", e)
+        self.shutdown()
+        return self.connect(attempts=1)
+
+    def bar_age_hours(self, pair: str) -> float | None:
+        """Hours since the forming daily bar opened, i.e. how late an entry would be
+        compared with the backtest, which fills at that open. Both times are broker time."""
+        mt5 = get_mt5()
+        sym = self._sym(pair)
+        rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_D1, 0, 1)
+        tick = mt5.symbol_info_tick(sym)
+        if rates is None or len(rates) == 0 or not tick:
+            return None
+        return max(0.0, (int(tick.time) - int(rates[0]["time"])) / 3600.0)
+
     def shutdown(self) -> None:
         try:
             get_mt5().shutdown()
@@ -175,7 +203,9 @@ class MT5Broker:
         terminal produces an exit deal with magic 0, and that loss must still count."""
         mt5 = get_mt5()
         from datetime import timedelta
-        deals = mt5.history_deals_get(since, datetime.now(timezone.utc) + timedelta(days=1)) or ()
+        deals = mt5.history_deals_get(since, datetime.now(timezone.utc) + timedelta(days=1))
+        if deals is None:        # an empty history is (), None means the request failed
+            raise BrokerUnavailable(f"trade history unreadable: {mt5.last_error()}")
         by_pos: dict[int, list] = {}
         for d in deals:
             if getattr(d, "position_id", 0):
@@ -208,7 +238,7 @@ class MT5Broker:
         mt5 = get_mt5()
         deals = mt5.history_deals_get(since, datetime.now(timezone.utc) + timedelta(days=1))
         if deals is None:
-            raise RuntimeError(f"trade history unreadable: {mt5.last_error()}")
+            raise BrokerUnavailable(f"trade history unreadable: {mt5.last_error()}")
         ours = {d.position_id for d in deals
                 if d.position_id and d.entry == mt5.DEAL_ENTRY_IN and d.magic == self.magic}
         infos: dict = {}
@@ -266,8 +296,11 @@ class MT5Broker:
 
     def positions(self) -> list[Position]:
         mt5 = get_mt5()
+        held = mt5.positions_get()
+        if held is None:         # no positions is (), None means the request failed
+            raise BrokerUnavailable(f"positions unreadable: {mt5.last_error()}")
         out = []
-        for p in mt5.positions_get() or ():
+        for p in held:
             if getattr(p, "magic", None) != self.magic:
                 continue
             side = 1 if p.type == mt5.POSITION_TYPE_BUY else -1

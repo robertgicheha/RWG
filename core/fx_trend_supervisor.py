@@ -41,6 +41,37 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def process_started(pid: int) -> float | None:
+    """Creation time (epoch seconds) of a Windows process, or None if unknown."""
+    if os.name != "nt" or pid <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+            return None
+        return ((t[0].dwHighDateTime << 32) + t[0].dwLowDateTime) / 1e7 - 11_644_473_600
+    finally:
+        k32.CloseHandle(h)
+
+
+def bot_alive(pid: int, pid_file: Path) -> bool:
+    """Is the bot that wrote `pid_file` still running? After a crash or reboot Windows can
+    give its pid to another program: that one started AFTER the file was written."""
+    if not pid_alive(pid):
+        return False
+    started = process_started(pid)
+    try:
+        return started is None or started <= pid_file.stat().st_mtime + 5
+    except OSError:
+        return True
+
+
 def _terminate(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
@@ -58,6 +89,7 @@ class BotSupervisor:
         self.pid_file, self.stop_file = d / "fx_trend.pid", d / "fx_trend.STOP"
         self.kill_file, self.hb_file = d / "fx_trend.KILL", d / "fx_trend_heartbeat.json"
         self.console_log = d / "logs" / "fx_trend_console.log"
+        self.autorun_file = d / "fx_trend.autorun.json"   # "should be running": read by the watchdog
 
     # ---- status ---------------------------------------------------------
     def pid(self) -> int:
@@ -67,8 +99,7 @@ class BotSupervisor:
             return 0
 
     def running(self) -> bool:
-        pid = self.pid()
-        return pid_alive(pid)
+        return bot_alive(self.pid(), self.pid_file)
 
     def status(self) -> dict:
         hb, age = {}, None
@@ -123,6 +154,7 @@ class BotSupervisor:
 
     def stop(self, timeout: float = 30.0) -> dict:
         """Graceful: bot leaves its loop, open positions stay open (stops remain at broker)."""
+        self.autorun_file.unlink(missing_ok=True)    # a deliberate stop stays stopped
         if not self.running():
             return {"ok": True, "message": "not running"}
         pid = self.pid()

@@ -48,6 +48,11 @@ fx_trend:
     max_drawdown_halt_pct: 8.0  # LOCK if account equity falls 8% from its peak
     # Unlock after reviewing: python scripts/run_fx_trend_bot.py --reset-breaker
     max_spread_pips: 3.0
+    # The daily bar opens at the broker's rollover, when spreads are often far above the limit.
+    # Instead of dropping the trade, the bot waits and checks again every poll:
+    entry_window_hours: 12        # give up on an entry this long after the daily open
+    exit_spread_wait_hours: 3     # a signal exit waits at most this long, then closes anyway
+    pair_lag_wait_minutes: 120    # wait for every pair's new daily bar (stop-losses stay at the broker)
     max_lots_per_order: 1.0
 
   costs:

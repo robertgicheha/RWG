@@ -12,7 +12,9 @@ Control (the admin dashboard does this for you):
   data/fx_trend.KILL  -> flatten this bot's positions, then exit
 
 Env: MT5_LOGIN, MT5_PASSWORD, MT5_SERVER (same as the main bot),
-     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional alerts).
+     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional alerts),
+     HEALTHCHECK_URL (optional outside monitor: alerts you when the bot or machine goes silent).
+     Test both with python scripts/fx_alerts_setup.py --test
 Logs: data/logs/fx_trend.log (INFO+), data/logs/fx_trend_errors.log (WARNING+).
 """
 import argparse
@@ -31,10 +33,11 @@ import yaml
 ROOT = Path(__file__).parent.parent
 sys.path.append(str(ROOT))
 
+from core.fx_alerts import make_heartbeat, make_notifier
 from core.fx_trend_autotrain import AutoTrainConfig, AutoTrainer
 from core.fx_trend_broker import MT5Broker
 from core.fx_trend_runner import FxTrendRunner, RunnerConfig
-from core.fx_trend_supervisor import pid_alive
+from core.fx_trend_supervisor import bot_alive
 from strategy.fx_autotrain import TrainSettings
 from strategy.fx_trend import TrendParams
 from strategy.fx_trend_backtest import BtConfig
@@ -57,27 +60,23 @@ def setup_logging():
         root.addHandler(h)
 
 
-def make_notifier():
-    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
-
-    def notify(msg: str):
-        if not (token and chat):
-            return
-        try:
-            import requests
-            requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                          data={"chat_id": chat, "text": f"[FX trend] {msg}"}, timeout=10)
-        except Exception as e:
-            log.warning("telegram failed: %s", e)
-    return notify
-
-
 def interruptible_sleep(seconds: float, stop_file: Path, kill_file: Path) -> None:
     end = time.time() + seconds
     while time.time() < end:
         if stop_file.exists() or kill_file.exists():
             return
         time.sleep(2)
+
+
+def write_heartbeat(path: Path, beat: dict) -> None:
+    """Never let a locked file (antivirus, dashboard) take the bot down."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(beat))
+        tmp.replace(path)
+    except OSError as e:
+        log.warning("heartbeat not written: %s", e)
 
 
 def main():
@@ -112,6 +111,8 @@ def main():
         max_open_positions=rk["max_open_positions"], max_net_per_currency=rk["max_net_per_currency"],
         daily_loss_halt_pct=rk["daily_loss_halt_pct"], weekly_loss_halt_pct=rk["weekly_loss_halt_pct"],
         max_spread_pips=rk["max_spread_pips"], max_lots_per_order=rk["max_lots_per_order"],
+        **{k: rk[k] for k in ("entry_window_hours", "exit_spread_wait_hours", "pair_lag_wait_minutes")
+           if k in rk},
         **{k: rk[k] for k in ("max_consecutive_losses", "pause_after_losses", "pause_days",
                               "pause_risk_factor", "max_drawdown_halt_pct") if k in rk},
         reinvest_pct=y.get("capital", {}).get("reinvest_pct", 100.0),
@@ -137,7 +138,7 @@ def main():
         other = int(pid_file.read_text().strip())
     except (OSError, ValueError):
         other = 0
-    if other and other != os.getpid() and pid_alive(other):
+    if other and other != os.getpid() and bot_alive(other, pid_file):
         msg = (f"Bot already running (pid {other}). Not starting a second copy. "
                f"Use the dashboard Control tab to stop/restart it, or tail data\\logs\\fx_trend.log.")
         log.error(msg)
@@ -152,7 +153,8 @@ def main():
         log.error("MT5 connection failed.")
         sys.exit("MT5 connection failed.")
 
-    notify = make_notifier()
+    notify = make_notifier(os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID"))
+    beat = make_heartbeat(None if args.once else os.environ.get("HEALTHCHECK_URL"))
     if not cfg.dry_run and not broker.is_demo():
         if not (args.allow_live and args.i_understand_the_risk):
             pid_file.unlink(missing_ok=True)
@@ -173,28 +175,55 @@ def main():
     log.info(msg)
     notify(msg)
     runner._event("lifecycle", msg)
+    autorun = ROOT / "data" / "fx_trend.autorun.json"
+    if not args.once:      # tells scripts/fx_watchdog.py to restart us after a crash or reboot
+        autorun.write_text(json.dumps({"args": sys.argv[1:]}))
+    online, last_error = True, None
     try:
         while True:
             if stop_file.exists():
                 log.info("STOP file found: exiting, positions left open.")
                 runner._event("lifecycle", "graceful stop requested, positions left open")
+                autorun.unlink(missing_ok=True)
                 break
-            trainer.poll(datetime.now(timezone.utc))
-            try:
-                result = runner.tick()
-            except Exception as e:  # never die silently, never die from one bad cycle
-                log.exception("cycle failed")
-                runner._event("error", f"cycle failed: {e}", level="ERROR")
-                notify(f"CYCLE ERROR: {e}")
-                result = {"skipped": "error"}
-            hb.parent.mkdir(parents=True, exist_ok=True)
-            hb.write_text(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                      "pid": os.getpid(), "mode": "dry_run" if cfg.dry_run else "orders",
-                                      "last_result": result.get("skipped") or "acted",
-                                      "equity": result.get("equity")}))
-            if result.get("skipped") == "kill_switch" or args.once:
+            if broker.ensure_connected():
+                if not online:
+                    online = True
+                    log.info("MT5 connection restored")
+                    notify("MT5 connection restored")
+                trainer.poll(datetime.now(timezone.utc))
+                try:
+                    result = runner.tick()
+                    last_error = None
+                except Exception as e:  # never die silently, never die from one bad cycle
+                    result = {"skipped": "error"}
+                    if str(e) != last_error:      # report each new problem once, not every poll
+                        last_error = str(e)
+                        log.exception("cycle failed")
+                        runner._event("error", f"cycle failed: {e}", level="ERROR")
+                        notify(f"CYCLE ERROR: {e}")
+            else:
+                result = {"skipped": "mt5_offline"}
+                if online:
+                    online = False
+                    msg = "MT5 is offline: nothing is sent until it reconnects. Stops stay at the broker."
+                    log.error(msg)
+                    runner._event("error", msg, level="ERROR")
+                    notify(msg)
+            write_heartbeat(hb, {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                 "pid": os.getpid(), "mode": "dry_run" if cfg.dry_run else "orders",
+                                 "last_result": result.get("skipped") or "acted",
+                                 "equity": result.get("equity")})
+            beat(result.get("skipped"))
+            if result.get("skipped") == "kill_switch":
+                autorun.unlink(missing_ok=True)
+                break
+            if args.once:
                 break
             interruptible_sleep(sch["poll_seconds"], stop_file, kill_file)
+    except KeyboardInterrupt:      # Ctrl+C is a deliberate stop
+        autorun.unlink(missing_ok=True)
+        log.info("interrupted: exiting, positions left open.")
     finally:
         pid_file.unlink(missing_ok=True)
         notify("stopped")

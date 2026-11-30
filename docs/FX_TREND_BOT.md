@@ -50,6 +50,57 @@ and restart (this also forgets any adopted settings). Editing `strategy:` also d
   Choosing recent winners has not worked, so promotion is currently blocked. It stays blocked
   while this number is not positive. Passing the gates would still not promise profit.
 
+## Order timing at the daily rollover
+The bot acts when a new daily bar opens, which is when spreads are widest. M1 history on
+FusionMarkets-Demo (22 days to 2026-11-30), first hour vs later, median pips: EURJPY 11-14 vs
+under 0.5; GBPJPY 4-5 vs under 0.6. USDCAD and USDCHF reach 6-13 at the 90th percentile.
+
+| Situation | What happens |
+|---|---|
+| Spread above `max_spread_pips`, or no quote, on an entry | Retried every poll until `entry_window_hours` (12) after the daily open |
+| Same, on a signal exit | Waits up to `exit_spread_wait_hours` (3), then closes anyway. New entries wait for exits |
+| Bot starts more than `entry_window_hours` after the daily open | No entries for that bar. Exits still run |
+| Some pairs have no new daily bar yet | Waits `pair_lag_wait_minutes` (120). A pair still late gets no entry |
+| Order rejected | Retried on the next poll; entries stop at the entry window |
+
+The backtest fills at the daily open, so live fills are later than modelled. The Costs report
+shows the price movement since the open.
+
+## Staying up
+- MT5 offline: nothing is sent, the bot reconnects by itself, and stops stay at the broker.
+- A failed MT5 request is an error, never "no positions" or "no trades".
+- An unreadable state file stops trading (the kill switch still works), because the file holds
+  the breaker lock. Repair or restore it; deleting it clears the lock and starting capital.
+- Restart after a crash or reboot (optional, Windows):
+  `powershell -ExecutionPolicy Bypass -File scripts\install_fx_watchdog.ps1` (`-Remove` to undo).
+  It only restarts a bot that was not stopped on purpose, with the same flags. It needs you logged
+  on. Start the bot once after installing this version so it records those flags.
+- The PC must stay awake: disable sleep and hibernate (on battery too), or use an always-on VPS.
+- The loss limits use whole-account equity. Give this bot its own account.
+
+## Alerts
+Both are optional and set in `.env`. Restart the bot after changing them.
+
+**Telegram** (trades, halts, errors the running bot can see)
+1. In Telegram, message `@BotFather`, send `/newbot`, and put the token in `TELEGRAM_BOT_TOKEN`.
+2. Open your new bot and send it any message (a bot cannot message you first).
+3. `python scripts/fx_alerts_setup.py --find-chat-id`, then put the id in `TELEGRAM_CHAT_ID`.
+
+**Outside heartbeat** (VPS down, bot dead or hung, MT5 offline)
+1. Create a check at a monitor such as healthchecks.io: period 5 minutes, grace 10 minutes.
+2. In the monitor, connect a notification channel (email or its Telegram integration).
+3. Put the check's ping URL in `HEALTHCHECK_URL`.
+
+The bot pings once per poll, except after a failed cycle, with MT5 offline, or when MT5 blocks
+orders (that last one is only checked while a new daily bar is waiting to be processed). The ping
+carries no account data. Stopping the bot on purpose also stops the pings, so pause the check
+first. A ping does not mean the bot is profitable or that every order succeeded.
+
+**Test:** `python scripts/fx_alerts_setup.py --test`
+
+Telegram messages that differ only in numbers are sent at most once an hour (closed trades are
+always sent), so retries do not flood your phone. The full record is in the log and dashboard.
+
 ## Circuit breakers (`risk:` in the config)
 - Every order carries a stop-loss. Gaps and slippage can make a loss larger than planned.
 - 4 losses in a row: 5-day pause, then half risk until a win.
@@ -74,6 +125,8 @@ and restart (this also forgets any adopted settings). Editing `strategy:` also d
 | `core/fx_trend_journal.py` | SQLite journal: cycles, signals, events, trades |
 | `core/fx_trend_analytics.py` | Performance + predictive analytics |
 | `core/fx_trend_supervisor.py` | Start / stop / restart / flatten the bot process |
+| `scripts/fx_watchdog.py` + `install_fx_watchdog.ps1` | Restart the bot after a crash or reboot |
+| `core/fx_alerts.py` + `scripts/fx_alerts_setup.py` | Telegram alerts, outside heartbeat, setup test |
 | `dashboard/fx_admin.py` + `templates/fx_admin.html` | Admin dashboard |
 | `config/fx_trend.yaml` | All settings |
 
