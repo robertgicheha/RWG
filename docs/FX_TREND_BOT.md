@@ -77,6 +77,12 @@ shows the price movement since the open.
   on. Start the bot once after installing this version so it records those flags.
 - The PC must stay awake: disable sleep and hibernate (on battery too), or use an always-on VPS.
 - The loss limits use whole-account equity. Give this bot its own account.
+- With a second bot on the same machine, each also needs its own MT5 installation (its own folder
+  and `MT5_TERMINAL_PATH`). This bot logs in only a terminal that has no account. It never switches
+  one that is on a different account: it sends nothing and reports why. When moving to a new
+  account, log its terminal in by hand.
+- Before starting on a new machine: `python scripts/fx_deploy_check.py`, adding
+  `--other <folder of the second bot>` if there is one. It reads the `.env` files only.
 
 ## Alerts
 Both are optional and set in `.env`. Restart the bot after changing them.

@@ -1,6 +1,7 @@
 """Failure modes that only show up live: rollover spreads, disconnects, late bars, bad files."""
 import json
 import os
+from types import SimpleNamespace
 from datetime import timedelta
 
 import pytest
@@ -175,3 +176,43 @@ def test_watchdog_restarts_only_a_bot_that_should_be_running(tmp_path):
     sup.stop()                                                           # deliberate stop
     check(tmp_path, popen)
     assert len(started) == 1
+
+
+class SharedTerminal:
+    """A terminal already logged in to `account` (0 = none)."""
+    def __init__(self, account, server="Demo"):
+        self.account, self.server, self.logins = account, server, []
+
+    def initialize(self, *a, **kw): return True
+    def shutdown(self): pass
+    def last_error(self): return (0, "")
+    def terminal_info(self): return SimpleNamespace(connected=True)
+
+    def account_info(self):
+        return SimpleNamespace(login=self.account, server=self.server) if self.account else None
+
+    def login(self, login, **kw):
+        self.logins.append(login)
+        self.account = login
+        return True
+
+
+@pytest.mark.parametrize("account,server", [(222, "Demo"), (111, "Other-Server")])
+def test_never_switches_a_terminal_away_from_another_account(monkeypatch, caplog, account, server):
+    mt5 = SharedTerminal(account, server)
+    monkeypatch.setattr(broker_mod, "get_mt5", lambda: mt5)
+    broker = MT5Broker(magic=1, login=111, password="x", server="Demo")
+    assert not broker.connect(attempts=3, wait_s=0)
+    assert not broker.ensure_connected() and not broker.ensure_connected()
+    assert mt5.logins == [] and broker.account_conflict
+    assert sum("Not switching" in r.getMessage() for r in caplog.records) == 1       # not every poll
+    mt5.account, mt5.server = 111, "Demo"                                  # switched back by hand
+    assert broker.ensure_connected() and not broker.account_conflict
+
+
+@pytest.mark.parametrize("account,logins", [(0, [111]), (111, [])])
+def test_logs_in_only_when_the_terminal_has_no_account(monkeypatch, account, logins):
+    mt5 = SharedTerminal(account)
+    monkeypatch.setattr(broker_mod, "get_mt5", lambda: mt5)
+    assert MT5Broker(magic=1, login=111, password="x", server="Demo").connect(attempts=1)
+    assert mt5.logins == logins

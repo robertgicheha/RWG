@@ -148,12 +148,14 @@ def main():
     pid_file.write_text(str(os.getpid()))
     stop_file.unlink(missing_ok=True)
 
+    notify = make_notifier(os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID"))
     if not broker.connect():
         pid_file.unlink(missing_ok=True)
+        if broker.account_conflict:      # repeats on every watchdog restart until it is fixed
+            notify(f"NOT STARTED: {broker.account_conflict}")
         log.error("MT5 connection failed.")
-        sys.exit("MT5 connection failed.")
+        sys.exit(broker.account_conflict or "MT5 connection failed.")
 
-    notify = make_notifier(os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID"))
     beat = make_heartbeat(None if args.once else os.environ.get("HEALTHCHECK_URL"))
     if not cfg.dry_run and not broker.is_demo():
         if not (args.allow_live and args.i_understand_the_risk):
@@ -206,7 +208,8 @@ def main():
                 result = {"skipped": "mt5_offline"}
                 if online:
                     online = False
-                    msg = "MT5 is offline: nothing is sent until it reconnects. Stops stay at the broker."
+                    why = broker.account_conflict or "MT5 is offline"
+                    msg = f"{why} Nothing is sent until this clears. Stops stay at the broker."
                     log.error(msg)
                     runner._event("error", msg, level="ERROR")
                     notify(msg)

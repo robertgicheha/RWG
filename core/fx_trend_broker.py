@@ -71,6 +71,7 @@ class MT5Broker:
         self.terminal_path = terminal_path   # pin to one terminal64.exe when several are installed
         self.login, self.password, self.server = login, password, server
         self.on_execution = None             # set by the runner to record send-time quotes
+        self.account_conflict = ""           # set while the terminal is on someone else's account
 
     # -- helpers -----------------------------------------------------------
     def _sym(self, pair: str) -> str:
@@ -104,14 +105,32 @@ class MT5Broker:
     def connect(self, attempts: int = 6, wait_s: float = 15.0, timeout_ms: int = 30_000) -> bool:
         """Attach to the terminal. Right after a reboot or a terminal update the terminal is
         still starting and initialize() can block or fail, so wait with a timeout and retry
-        instead of hanging forever or giving up on the first try."""
+        instead of hanging forever or giving up on the first try.
+
+        We log in only when the terminal has no account. A terminal already on a different
+        account is never switched: another bot or a person may be using it."""
         import time as _time
+        reported, self.account_conflict = self.account_conflict, ""
         for i in range(1, attempts + 1):
             try:
                 mt5 = get_mt5()
                 args = (self.terminal_path,) if self.terminal_path else ()
                 if mt5.initialize(*args, timeout=timeout_ms):
-                    if not self.login or mt5.login(self.login, password=self.password, server=self.server):
+                    if not self.login:
+                        return True
+                    acct = mt5.account_info()
+                    current = int(getattr(acct, "login", 0) or 0)
+                    if current and not self._our_account(acct):
+                        self.account_conflict = (
+                            f"the MT5 terminal is logged in to account {current} on {acct.server}, not the "
+                            "account in .env. Not switching it, in case something else is using it. Give this "
+                            "bot its own MT5 installation (MT5_TERMINAL_PATH), or if this terminal is only "
+                            "for this bot, log it in to the right account by hand.")
+                        if self.account_conflict != reported:      # not on every poll
+                            logger.error(self.account_conflict)
+                        mt5.shutdown()
+                        return False             # waiting will not change whose terminal it is
+                    if current or mt5.login(self.login, password=self.password, server=self.server):
                         return True
                     logger.error("MT5 login failed: %s", mt5.last_error())
                     mt5.shutdown()
@@ -124,13 +143,17 @@ class MT5Broker:
                 _time.sleep(wait_s)
         return False
 
+    def _our_account(self, acct) -> bool:
+        return int(acct.login) == self.login and (not self.server or acct.server == self.server)
+
     def ensure_connected(self) -> bool:
         """True if the terminal is online and on our account. Otherwise try once to
-        re-attach (terminal restarted, updated or logged into another account)."""
+        re-attach (terminal restarted or updated). False while it is on another account."""
         try:
             mt5 = get_mt5()
             term, acct = mt5.terminal_info(), mt5.account_info()
-            if term and acct and (not self.login or acct.login == self.login):
+            if term and acct and (not self.login or self._our_account(acct)):
+                self.account_conflict = ""
                 return bool(getattr(term, "connected", True))  # offline: the terminal reconnects itself
         except Exception as e:
             logger.warning("MT5 connection check failed: %s", e)
