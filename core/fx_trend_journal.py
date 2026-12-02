@@ -101,8 +101,10 @@ class Journal:
             return [dict(r) for r in c.execute(sql, args).fetchall()]
 
     def equity_series(self, limit: int = 2000) -> list[dict]:
+        # Equity 0 is a failed MT5 read that an older version recorded as a -100% day. The row
+        # stays in the file but is left out here, or the drawdown shows -100% for good.
         rows = self._rows("SELECT ts,bar,equity,daily_pct,weekly_pct,halted,n_positions FROM cycles "
-                          "ORDER BY id DESC LIMIT ?", (limit,))
+                          "WHERE equity > 0 ORDER BY id DESC LIMIT ?", (limit,))
         return rows[::-1]
 
     def events(self, limit: int = 200, level: str | None = None) -> list[dict]:

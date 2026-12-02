@@ -21,6 +21,7 @@ import bisect
 import hmac
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from core.fx_trend_analytics import performance, project_equity, running_stats
+from core.fx_trend_analytics import net_of, performance, project_equity, running_stats
 from core.fx_trend_journal import Journal
 from core.fx_trend_supervisor import BotSupervisor
 
@@ -85,10 +86,101 @@ def trade_returns(trades: list[dict], cycles: list[dict]) -> list[float]:
     return out
 
 
+def attribution(snap: dict, trades: list[dict]) -> dict | None:
+    """Split the account's change since the starting capital into this bot's part and the rest.
+    Equity covers the whole account; trades and floating P&L are this bot's only. The rest is
+    other bots, manual trades, deposits or withdrawals, and entry fees on open trades."""
+    start = (snap.get("capital") or {}).get("starting_capital")
+    equity = (snap.get("account") or {}).get("equity")
+    if not start or equity is None:
+        return None
+    closed = sum(net_of(t) for t in trades)
+    floating = snap.get("floating_pnl") or 0.0
+    change = equity - start
+    return {"account_change": round(change, 2), "bot_closed": round(closed, 2),
+            "bot_open": round(floating, 2), "bot_total": round(closed + floating, 2),
+            "not_this_bot": round(change - closed - floating, 2)}
+
+
+class CapitalBody(BaseModel):
+    amount: float = 0.0               # trading capital cap in account currency; 0 = no cap
+    risk_pct: float | None = None     # optional override of the per-trade risk %; None = config value
+
+
+class EnvBody(BaseModel):
+    updates: dict[str, str]
+
+
+ENV_SECRET = ("PASSWORD", "TOKEN", "SECRET", "KEY")
+ENV_LOCKED = {"FX_ADMIN_TOKEN"}      # changing it here would lock you out of the dashboard
+ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def _is_secret(key: str) -> bool:
+    return any(w in key.upper() for w in ENV_SECRET)
+
+
+def parse_env(text: str) -> dict[str, str]:
+    out = {}
+    for line in text.splitlines():
+        t = line.strip()
+        if t and not t.startswith("#") and "=" in t:
+            k, v = t.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def apply_env(text: str, updates: dict[str, str]) -> str:
+    """Rewrite KEY=value lines in place, keeping comments and order. Unknown keys are appended."""
+    left, lines = dict(updates), []
+    for line in text.splitlines():
+        t = line.strip()
+        k = t.split("=", 1)[0].strip() if t and not t.startswith("#") and "=" in t else None
+        if k in left:
+            lines.append(f"{k}={left.pop(k)}")
+        else:
+            lines.append(line)
+    lines += [f"{k}={v}" for k, v in left.items()]
+    return "\n".join(lines) + "\n"
+
+
 class ControlBody(BaseModel):
     action: str
     mode: str = "dry_run"        # dry_run | orders
     confirm: str = ""
+
+
+def min_amounts(root: Path, strat: dict, risk_pct: float) -> dict[str, float]:
+    """ESTIMATE of the smallest trading amount at which a 0.01-lot trade fits inside the risk
+    budget, per pair (USD account assumed). Loss at the stop for 0.01 lot (1,000 units) is
+    atr_stop_mult x ATR x 1000, converted to USD; amount = that loss / risk fraction."""
+    import pandas as pd
+    out, px, frames = {}, {}, {}
+    for f in (root / "data" / "fx_daily").glob("*.csv"):
+        try:
+            df = pd.read_csv(f).tail(40)
+            df.columns = [c.lower() for c in df.columns]
+            frames[f.stem.upper()] = df
+            px[f.stem.upper()] = float(df["close"].iloc[-1])
+        except Exception:
+            continue
+    mult = float(strat.get("atr_stop_mult", 2.0))
+    for pair, df in frames.items():
+        try:
+            pc = df["close"].shift(1)
+            tr = pd.concat([df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1).max(axis=1)
+            dist = float(tr.tail(14).mean()) * mult
+            quote = pair[3:]
+            if quote == "USD":
+                loss = dist * 1000
+            elif quote in ("JPY", "CHF", "CAD"):
+                loss = dist * 1000 / (px.get("USD" + quote) or px[pair])
+            else:
+                continue
+            out[pair] = round(loss / (risk_pct / 100.0), 2)
+        except Exception:
+            continue
+    return out
 
 
 def create_app(root: Path | str = ROOT, token: str | None = None) -> FastAPI:
@@ -143,6 +235,7 @@ def create_app(root: Path | str = ROOT, token: str | None = None) -> FastAPI:
             "bot": sup.status(), "snapshot": snap, "snapshot_age_s": _age(snap.get("ts")),
             "state": state, "last_cycle": last, "performance": perf,
             "errors_24h": len(errors),
+            "attribution": attribution(snap, trades),
             "equity": [{"t": c["bar"] or c["ts"][:10], "v": c["equity"]} for c in cycles[-1500:]],
             "events": journal.events(15),
         }
@@ -242,6 +335,74 @@ def create_app(root: Path | str = ROOT, token: str | None = None) -> FastAPI:
         path = root / "config" / "fx_trend.yaml"
         text = path.read_text() if path.exists() else ""
         return {"yaml": text, "parsed": yaml.safe_load(text) if text else {}}
+
+    # ------------------------------------------------------------------ trading amount
+    cap_path = root / "data" / "fx_trend_trading_capital.json"
+
+    @app.get("/api/capital", dependencies=protected)
+    def get_capital():
+        from core.fx_trend_runner import load_trading_limits
+        amount, risk = load_trading_limits(cap_path)
+        snap = _read_json(root / "data" / "fx_trend_snapshot.json", {}) or {}
+        cfg = (yaml.safe_load((root / "config" / "fx_trend.yaml").read_text()) or {}).get("fx_trend", {})
+        strat = cfg.get("strategy") or {}
+        need = min_amounts(root, strat, float(risk or strat.get("risk_pct") or 0.5))
+        return {"amount": amount, "risk_pct": risk,
+                "config_risk_pct": strat.get("risk_pct"),
+                "equity": (snap.get("account") or {}).get("equity"),
+                "min_amount_by_pair": need,
+                "min_amount": min(need.values()) if need else None}
+
+    @app.post("/api/capital", dependencies=protected)
+    def set_capital(body: CapitalBody, request: Request):
+        amt = body.amount
+        if not (amt == amt) or amt < 0 or amt > 1_000_000 or (0 < amt < 1):
+            raise HTTPException(400, "Amount must be 0 (no cap) or between 1 and 1,000,000.")
+        if body.risk_pct is not None and not (0.05 <= body.risk_pct <= 2.0):
+            raise HTTPException(400, "Risk per trade must be between 0.05% and 2%.")
+        cap_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cap_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"amount": amt, "risk_pct": body.risk_pct,
+                                   "set_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}))
+        os.replace(tmp, cap_path)          # the bot reads this every cycle: never leave it half-written
+        journal.add_event("control", f"dashboard set trading capital={amt or 'no cap'} risk_pct="
+                                     f"{body.risk_pct or 'config'} from "
+                                     f"{request.client.host if request.client else '?'}", level="INFO")
+        return {"ok": True, "amount": amt, "risk_pct": body.risk_pct}
+
+    # ------------------------------------------------------------------ .env
+    env_path = root / ".env"
+
+    @app.get("/api/env", dependencies=protected)
+    def get_env():
+        vals = parse_env(env_path.read_text(encoding="utf-8")) if env_path.exists() else {}
+        return {"items": [{"key": k, "secret": _is_secret(k), "locked": k in ENV_LOCKED,
+                           "set": bool(v), "value": "" if _is_secret(k) else v}
+                          for k, v in vals.items()]}
+
+    @app.post("/api/env", dependencies=protected)
+    def set_env(body: EnvBody, request: Request):
+        text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+        current, clean = parse_env(text), {}
+        for k, v in body.updates.items():
+            if not ENV_KEY.match(k):
+                raise HTTPException(400, f"Invalid variable name {k!r}")
+            if k in ENV_LOCKED:
+                raise HTTPException(400, f"{k} can only be changed by editing .env on the server")
+            if any(c in v for c in "\r\n\x00"):
+                raise HTTPException(400, f"{k}: value must be a single line")
+            if _is_secret(k) and v == "":
+                continue                      # blank secret = keep the existing one
+            if current.get(k) != v:
+                clean[k] = v
+        if clean:
+            tmp = env_path.with_suffix(".tmp")
+            tmp.write_text(apply_env(text, clean), encoding="utf-8")
+            os.replace(tmp, env_path)
+            journal.add_event("control", f".env updated from dashboard ({', '.join(sorted(clean))}) from "
+                                         f"{request.client.host if request.client else '?'}; "
+                                         "restart the bot to apply", level="WARNING")
+        return {"ok": True, "changed": sorted(clean), "restart_needed": bool(clean)}
 
     # ------------------------------------------------------------------ control
     @app.post("/api/control", dependencies=protected)

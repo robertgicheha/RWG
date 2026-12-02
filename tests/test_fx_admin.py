@@ -239,3 +239,77 @@ def test_trade_returns_use_equity_at_close():
     ts = [{"close_time": "2026-01-15T00:00:00", "profit": 10, "commission": 0, "swap": 0},
           {"close_time": "2026-02-15T00:00:00", "profit": 10, "commission": 0, "swap": 0}]
     assert trade_returns(ts, cycles) == [0.01, 0.005]
+
+
+def test_failed_equity_reads_never_show_as_a_total_loss(client):
+    c, root = client
+    j = Journal(root / "data/fx_trend.db")
+    for i, eq in enumerate([10_000, 0.0, 9_900]):
+        j.add_cycle(f"2026-03-0{i + 1}", eq, 0.0, 0.0, False, 0)
+    o = c.get("/api/overview", headers=H).json()
+    assert [e["v"] for e in o["equity"]] == [10_000, 9_900]
+    assert o["performance"]["max_drawdown_pct"] == -1.0
+
+
+def test_account_loss_is_not_blamed_on_a_winning_bot(client):
+    c, root = client
+    Journal(root / "data/fx_trend.db").upsert_trades([trade(1, 12.0), trade(2, 8.0)])
+    (root / "data/fx_trend_snapshot.json").write_text(json.dumps(
+        {"capital": {"starting_capital": 10_000}, "account": {"equity": 9_890}, "floating_pnl": -5.0}))
+    o = c.get("/api/overview", headers=H).json()
+    a = o["attribution"]
+    closed = o["performance"]["net_pnl"]
+    assert o["performance"]["win_rate"] == 1.0 and a["bot_closed"] == closed > 0
+    assert a["account_change"] == -110 and a["bot_total"] == round(closed - 5, 2)
+    assert round(a["bot_total"] + a["not_this_bot"], 2) == a["account_change"]
+
+
+def test_no_split_without_a_snapshot(client):
+    c, _ = client
+    assert c.get("/api/overview", headers=H).json()["attribution"] is None
+
+
+# ---------------- trading amount ----------------
+def test_trading_capital_roundtrip_and_validation(tmp_path):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "fx_trend.yaml").write_text("fx_trend:\n  strategy:\n    risk_pct: 0.5\n")
+    c = TestClient(create_app(tmp_path, TOKEN))
+    assert c.post("/api/capital", json={"amount": 10}).status_code == 401
+    assert c.post("/api/capital", json={"amount": 0.5}, headers=H).status_code == 400
+    assert c.post("/api/capital", json={"amount": -5}, headers=H).status_code == 400
+    assert c.post("/api/capital", json={"amount": 10, "risk_pct": 9}, headers=H).status_code == 400
+    assert c.post("/api/capital", json={"amount": 10, "risk_pct": 1.0}, headers=H).status_code == 200
+    got = c.get("/api/capital", headers=H).json()
+    assert got["amount"] == 10 and got["risk_pct"] == 1.0 and got["config_risk_pct"] == 0.5
+
+
+def test_load_trading_limits_ignores_bad_files(tmp_path):
+    from core.fx_trend_runner import load_trading_limits
+    f = tmp_path / "c.json"
+    assert load_trading_limits(f) == (0.0, None)
+    f.write_text("{not json")
+    assert load_trading_limits(f) == (0.0, None)
+    f.write_text(json.dumps({"amount": "abc", "risk_pct": 50}))
+    assert load_trading_limits(f) == (0.0, None)
+    f.write_text(json.dumps({"amount": 25, "risk_pct": 0.75}))
+    assert load_trading_limits(f) == (25.0, 0.75)
+
+
+# ---------------- .env editor ----------------
+def test_env_editor_masks_secrets_and_preserves_comments(tmp_path):
+    (tmp_path / ".env").write_text("# note\nMT5_LOGIN=1\nMT5_PASSWORD=hunter2\nFX_ADMIN_TOKEN=" + TOKEN + "\n")
+    c = TestClient(create_app(tmp_path, TOKEN))
+    assert c.get("/api/env").status_code == 401
+    items = {i["key"]: i for i in c.get("/api/env", headers=H).json()["items"]}
+    assert items["MT5_PASSWORD"]["value"] == "" and items["MT5_PASSWORD"]["set"]
+    assert "hunter2" not in c.get("/api/env", headers=H).text
+    r = c.post("/api/env", json={"updates": {"MT5_LOGIN": "2", "MT5_PASSWORD": ""}}, headers=H).json()
+    assert r["changed"] == ["MT5_LOGIN"]
+    text = (tmp_path / ".env").read_text()
+    assert "# note" in text and "MT5_LOGIN=2" in text and "MT5_PASSWORD=hunter2" in text
+    assert c.post("/api/env", json={"updates": {"MT5_PASSWORD": "new"}}, headers=H).json()["changed"] == ["MT5_PASSWORD"]
+    assert c.post("/api/env", json={"updates": {"FX_ADMIN_TOKEN": "x" * 20}}, headers=H).status_code == 400
+    assert c.post("/api/env", json={"updates": {"bad key": "1"}}, headers=H).status_code == 400
+    assert c.post("/api/env", json={"updates": {"A": "x\nB=1"}}, headers=H).status_code == 400
+    assert c.post("/api/env", json={"updates": {"NEW_KEY": "v"}}, headers=H).status_code == 200
+    assert "NEW_KEY=v" in (tmp_path / ".env").read_text()

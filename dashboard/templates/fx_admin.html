@@ -130,7 +130,7 @@ button.danger{border-color:var(--bad);color:var(--bad)}button.ok{border-color:va
 <section id="t-overview">
   <div id="banner"></div>
   <div class="grid kpis" id="k-over"></div>
-  <h3 class="mute" style="font-size:12px;letter-spacing:.05em;text-transform:uppercase;margin:4px 0 8px"><span data-i="award"></span> Trade scoreboard (updates after every closed trade)</h3>
+  <h3 class="mute" style="font-size:12px;letter-spacing:.05em;text-transform:uppercase;margin:4px 0 8px"><span data-i="award"></span> This bot's trades only (updates after every closed trade)</h3>
   <div class="grid kpis" id="k-score"></div>
   <h3 class="mute" style="font-size:12px;letter-spacing:.05em;text-transform:uppercase;margin:4px 0 8px"><span data-i="globe"></span> Market watch</h3>
   <div class="grid watch" id="watch"></div>
@@ -141,8 +141,8 @@ button.danger{border-color:var(--bad);color:var(--bad)}button.ok{border-color:va
     <canvas id="c-candle" class="candle"></canvas>
   </div>
   <div class="grid two">
-    <div class="card"><h3><span data-i="trend"></span> Equity</h3><canvas id="c-eq"></canvas></div>
-    <div class="card"><h3><span data-i="down"></span> Drawdown %</h3><canvas id="c-dd"></canvas></div>
+    <div class="card"><h3><span data-i="trend"></span> Account equity (all activity)</h3><canvas id="c-eq"></canvas></div>
+    <div class="card"><h3><span data-i="down"></span> Account drawdown %</h3><canvas id="c-dd"></canvas></div>
   </div>
   <div class="grid two" style="margin-top:12px">
     <div class="card"><h3><span data-i="pulse"></span> Bot health</h3><div id="health"></div></div>
@@ -201,6 +201,17 @@ button.danger{border-color:var(--bad);color:var(--bad)}button.ok{border-color:va
 </section>
 
 <section id="t-control">
+  <div class="card"><h3><span data-i="coins"></span> Trading amount</h3>
+    <div class="row">
+      <label>Trade with (account currency) <input id="cap-amt" type="number" min="0" step="1" style="width:110px"></label>
+      <label>Risk per trade % <input id="cap-risk" type="number" min="0.05" max="2" step="0.05" style="width:90px" placeholder="config"></label>
+      <button class="btn ok" id="cap-save">Save</button>
+    </div>
+    <p class="note" id="cap-info"></p>
+    <p class="note">The bot sizes every trade as if the account held at most this amount (0 = use the whole account).
+    Applies from the next entry, no restart needed. It limits position size, not what sits in the account.
+    If the risk budget is smaller than one minimum lot (0.01) with the stop distance, the bot skips the trade rather than over-risk.</p>
+    <div id="cap-msg"></div></div>
   <div class="card"><h3><span data-i="power"></span> Process control</h3>
     <div class="row" id="ctl-status"></div>
     <div class="row">
@@ -219,6 +230,15 @@ button.danger{border-color:var(--bad);color:var(--bad)}button.ok{border-color:va
     The dashboard cannot enable trading on a live account: that needs CLI flags on the bot.</p>
     <div id="msg"></div></div>
 </section>
+
+<section id="t-env"><div class="card"><h3><span data-i="cog"></span> Environment (.env)</h3>
+  <div id="env-rows"></div>
+  <div class="row"><button class="btn ok" id="env-save">Save changes</button>
+  <input id="env-nk" placeholder="NEW_KEY" style="width:170px"><input id="env-nv" placeholder="value" style="width:220px"><button class="btn" id="env-add">Add</button></div>
+  <p class="note">Secrets are never sent to your browser: they show as set / not set. Leave a secret box empty to keep it, type to replace it.
+  Changes are written to .env but only take effect after you restart the bot (Control tab). FX_ADMIN_TOKEN can only be changed on the server.
+  Pointing MT5_* at a real account still does not enable live orders: that needs the CLI flags.</p>
+  <div id="env-msg"></div></div></section>
 
 <section id="t-config"><div class="card"><h3><span data-i="cog"></span> config/fx_trend.yaml (read-only)</h3><pre class="log" id="cfg"></pre>
 <p class="note">Edit the file on the server, then Restart. Changes are not applied to a running bot.</p></div></section>
@@ -247,7 +267,7 @@ const ICONS = {
 function icon(n){ return '<svg class="i" viewBox="0 0 24 24">'+(ICONS[n]||"")+'</svg>'; }
 function paintIcons(root=document){ root.querySelectorAll("[data-i]").forEach(e => { if (!e.dataset.done) { e.innerHTML = icon(e.dataset.i); e.dataset.done = 1; if (e.classList.contains("logo")) e.firstChild.style.cssText="width:18px;height:18px"; } }); }
 const TABS = [["overview","Overview","chart"],["positions","Positions","layers"],["trades","Trades","check"],["signals","Signals","signal"],
-  ["analysis","Analysis","bars"],["predictive","Predictive","compass"],["backtest","Backtest","scale"],["costs","Costs","coins"],["logs","Logs","list"],["control","Control","power"],["config","Config","cog"]];
+  ["analysis","Analysis","bars"],["predictive","Predictive","compass"],["backtest","Backtest","scale"],["costs","Costs","coins"],["logs","Logs","list"],["control","Control","power"],["env","Env","cog"],["config","Config","cog"]];
 let TOKEN = sessionStorage.getItem("fxtok") || "", TAB = "overview", TIMER = null, SELPAIR = null;
 
 // ---------- helpers ----------
@@ -414,24 +434,28 @@ async function rOverview() {
   if (b.kill_file_present) ban("Kill file present: the bot will flatten and exit as soon as it runs. Clear it on the Control tab to allow starting.");
   if (b.running && b.health==="unresponsive") ban("Bot process is alive but its heartbeat is stale ("+b.heartbeat_age_s+"s). Check the error log.");
   if (d.snapshot_age_s!=null && d.snapshot_age_s>300 && b.running) ban("Account snapshot is "+d.snapshot_age_s+"s old: MT5 may be disconnected.");
+  // Equity and the loss limits cover the whole account; trades and win rate are this bot's only.
+  const att = d.attribution;
+  if (att && Math.abs(att.not_this_bot) >= 1) ban("This bot's total is "+fmt(att.bot_total)+" (closed and open). The account has changed by "+fmt(att.account_change)+": "+fmt(att.not_this_bot)+" of that is not from this bot (other bots, manual trades, deposits or withdrawals, or fees on open trades). Account figures and loss limits include it.");
   // KPI cards
   const hasCap = cap.starting_capital;
+  const few = n => n < 30 ? " · too few to judge" : "";
   $("#k-over").replaceChildren(
-    kpi("Equity", a.equity!=null ? fmt(a.equity)+" "+(a.currency||"") : "-", a.balance!=null ? "balance "+fmt(a.balance) : "no snapshot", hasCap ? cap.profit : null, "wallet"),
-    kpi("Profit vs start", hasCap ? fmt(cap.profit) : "-", hasCap ? "start "+fmt(cap.starting_capital)+" · reinvest "+cap.reinvest_pct+"% · banked "+fmt(cap.banked) : "", hasCap ? cap.profit : null, "coins"),
-    kpi("Floating P&L", fmt(s.floating_pnl||0), (s.positions||[]).length+" open positions", s.floating_pnl||0, "pulse"),
-    kpi("Today", pct(lc.daily_pct), "halt at -2%", lc.daily_pct||0, "cal"),
-    kpi("This week", pct(lc.weekly_pct), "halt at -4%", lc.weekly_pct||0, "cal"),
-    kpi("Net P&L (closed)", fmt(p.net_pnl||0), (p.n_trades||0)+" trades", p.net_pnl||0, "check"),
-    kpi("Win rate", p.win_rate!=null ? fmt(p.win_rate*100,1)+"%" : "-", "profit factor "+(p.profit_factor??"-"), p.win_rate!=null ? p.win_rate-0.5 : null, "target"),
-    kpi("Max drawdown", p.max_drawdown_pct!=null ? fmt(p.max_drawdown_pct)+"%" : "-", "now "+(p.current_drawdown_pct!=null?fmt(p.current_drawdown_pct)+"%":"-"), p.max_drawdown_pct ? -Math.abs(p.max_drawdown_pct) : 0, "shield"));
+    kpi("Account equity", a.equity!=null ? fmt(a.equity)+" "+(a.currency||"") : "-", a.balance!=null ? "balance "+fmt(a.balance) : "no snapshot", hasCap ? cap.profit : null, "wallet"),
+    kpi("Account change", hasCap ? fmt(cap.profit) : "-", hasCap ? "all activity · start "+fmt(cap.starting_capital)+" · reinvest "+cap.reinvest_pct+"% · banked "+fmt(cap.banked) : "", hasCap ? cap.profit : null, "coins"),
+    kpi("This bot: total", att ? fmt(att.bot_total) : "-", att ? "closed "+fmt(att.bot_closed)+" · open "+fmt(att.bot_open) : (att === undefined ? "restart the dashboard to see this" : "no snapshot"), att ? att.bot_total : null, "check"),
+    kpi("Not from this bot", att ? fmt(att.not_this_bot) : "-", "other activity on this account", att ? att.not_this_bot : null, "layers"),
+    kpi("This bot: open P&L", fmt(s.floating_pnl||0), (s.positions||[]).length+" open positions", s.floating_pnl||0, "pulse"),
+    kpi("Account today", pct(lc.daily_pct), "halt at -2% · last daily check", lc.daily_pct||0, "cal"),
+    kpi("Account this week", pct(lc.weekly_pct), "halt at -4% · last daily check", lc.weekly_pct||0, "cal"),
+    kpi("Account drawdown", p.max_drawdown_pct!=null ? fmt(p.max_drawdown_pct)+"%" : "-", "now "+(p.current_drawdown_pct!=null?fmt(p.current_drawdown_pct)+"%":"-"), p.max_drawdown_pct ? -Math.abs(p.max_drawdown_pct) : 0, "shield"));
   // trade scoreboard: totals after the most recent closed trade (+ the open trades on top)
   const lt = tr.trades[0], nets = tr.trades.map(t=>t.net), lossN = nets.filter(x=>x<0).length, flatN = nets.filter(x=>x===0).length;
   const floating = s.floating_pnl||0, made = lt ? lt.cum_pnl : 0, openN = (s.positions||[]).length;
   $("#k-score").replaceChildren(
-    kpi("Total money made", fmt(made), lt ? "after "+lt.n+" closed trades" : "no closed trades yet", made, "coins"),
-    kpi("Made incl. open trades", fmt(made+floating), openN+" open · floating "+fmt(floating), made+floating, "wallet"),
-    kpi("Win rate", lt ? fmt(lt.win_rate_pct,1)+"%" : "-", lt ? lt.wins+" wins / "+lossN+" losses"+(flatN?" / "+flatN+" flat":"") : "waiting for the first close", lt ? lt.win_rate_pct-50 : null, "target"),
+    kpi("This bot: closed P&L", fmt(made), lt ? "after "+lt.n+" closed trades" : "no closed trades yet", made, "coins"),
+    kpi("This bot: incl. open", fmt(made+floating), openN+" open · floating "+fmt(floating), made+floating, "wallet"),
+    kpi("This bot: win rate", lt ? fmt(lt.win_rate_pct,1)+"%" : "-", lt ? lt.wins+" wins / "+lossN+" losses"+(flatN?" / "+flatN+" flat":"")+few(lt.n) : "waiting for the first close", lt ? lt.win_rate_pct-50 : null, "target"),
     kpi("Last closed trade", lt ? fmt(lt.net) : "-", lt ? lt.pair+" "+(lt.side>0?"BUY":"SELL")+" · "+when(lt.close_time) : "none yet", lt ? lt.net : null, "check"),
     kpi("Best / worst trade", lt ? fmt(Math.max(...nets))+" / "+fmt(Math.min(...nets)) : "-", "single closed trades", lt ? Math.max(...nets)+Math.min(...nets) : null, "award"));
   // market watch
@@ -495,8 +519,8 @@ function drawTrades() {
   const f = $("#tr-pair").value, rows = TRADES.filter(t=>!f||t.pair===f);
   const last = TRADES[0];                                    // newest trade carries the all-time totals
   $("#k-trades").replaceChildren(
-    kpi("Total money made", last ? fmt(last.cum_pnl) : "0.00", "after "+(last?last.n:0)+" closed trades", last ? last.cum_pnl : 0, "coins"),
-    kpi("Win rate", last ? fmt(last.win_rate_pct,1)+"%" : "-", last ? last.wins+" wins / "+last.n+" trades" : "no closed trades yet", last ? last.win_rate_pct-50 : null, "target"),
+    kpi("This bot: closed P&L", last ? fmt(last.cum_pnl) : "0.00", "after "+(last?last.n:0)+" closed trades", last ? last.cum_pnl : 0, "coins"),
+    kpi("Win rate", last ? fmt(last.win_rate_pct,1)+"%" : "-", last ? last.wins+" wins / "+last.n+" trades"+(last.n<30?" · too few to judge":"") : "no closed trades yet", last ? last.win_rate_pct-50 : null, "target"),
     kpi("Last trade", last ? fmt(last.net) : "-", last ? last.pair+" "+(last.side>0?"BUY":"SELL") : "", last ? last.net : null, "check"));
   const chron = [...TRADES].reverse();
   lineChart($("#c-cum"), chron.map(t=>(t.close_time||"").slice(0,10)), [{name:"total made",values:chron.map(t=>t.cum_pnl),color:colors().accent}], {zero:true, area:true});
@@ -537,7 +561,7 @@ async function rAnalysis() {
     kpi("Net P&L", fmt(d.net_pnl||0), d.n_trades+" trades", d.net_pnl||0, "coins"), kpi("Win rate", d.win_rate!=null?fmt(d.win_rate*100,1)+"%":"-", "avg win "+fmt(d.avg_win||0)+" / loss "+fmt(d.avg_loss||0), d.win_rate!=null?d.win_rate-0.5:null, "target"),
     kpi("Profit factor", d.profit_factor ?? "-", "expectancy "+fmt(d.expectancy||0)+"/trade", d.profit_factor!=null ? d.profit_factor-1 : null, "scale"), kpi("Best / worst", fmt(d.best||0)+" / "+fmt(d.worst||0), "single trades", null, "award"),
     kpi("Streaks", (d.max_win_streak||0)+"W / "+(d.max_loss_streak||0)+"L", "max consecutive", null, "signal"), kpi("Avg hold", d.avg_hold_days!=null?d.avg_hold_days+" d":"-", "", null, "clock"),
-    kpi("Max drawdown", d.max_drawdown_pct!=null?fmt(d.max_drawdown_pct)+"%":"-", "return "+(d.return_pct!=null?pct(d.return_pct):"-"), d.max_drawdown_pct ? -Math.abs(d.max_drawdown_pct) : 0, "shield"));
+    kpi("Account drawdown", d.max_drawdown_pct!=null?fmt(d.max_drawdown_pct)+"%":"-", "account return "+(d.return_pct!=null?pct(d.return_pct):"-"), d.max_drawdown_pct ? -Math.abs(d.max_drawdown_pct) : 0, "shield"));
   const m = d.by_month||[]; barChart($("#c-month"), m.map(x=>x.month), m.map(x=>x.net));
   $("#tb-bypair").replaceChildren(table([{h:"Pair",f:r=>r.pair},{h:"Trades",f:r=>r.trades},{h:"Win %",f:r=>fmt(r.win_rate*100,0)},{h:"Net",f:r=>fmt(r.net),pl:r=>r.net}], d.by_pair||[]));
   $("#bysd").textContent = d.by_side ? "Long net "+fmt(d.by_side.long||0)+" · Short net "+fmt(d.by_side.short||0) : "";
@@ -612,14 +636,50 @@ async function rLogs() {
   $("#lg-info").textContent = d.exists ? Math.round(d.size/1024)+" KB" : "";
   const ev = (await api("/api/events?limit=150")).events; $("#ev-all").replaceChildren(...(ev.length?ev.map(evRow):[el("p",{class:"mute",text:"No events yet."})]));
 }
+async function rCapital() {
+  const c = await api("/api/capital"), a = $("#cap-amt");
+  if (document.activeElement !== a && document.activeElement !== $("#cap-risk")) { a.value = c.amount || 0; $("#cap-risk").value = c.risk_pct || ""; }
+  const rp = c.risk_pct || c.config_risk_pct || 0, base = c.amount || c.equity || 0;
+  $("#cap-info").textContent = "Account equity: " + (c.equity!=null?c.equity.toFixed(2):"-") + ". Risk per trade at these settings: ~" + (base*rp/100).toFixed(2) + " (" + rp + "% of " + base.toFixed(2) + ").";
+  if (c.min_amount) {
+    const by = Object.entries(c.min_amount_by_pair).sort((x,y)=>x[1]-y[1]).map(([p,v])=>p+" ~"+v.toFixed(0)).join(", ");
+    const ok = base >= c.min_amount;
+    $("#cap-info").textContent += " Estimated minimum to place a 0.01-lot trade at "+rp+"% risk: from ~"+c.min_amount.toFixed(0)+" ("+by+"). " +
+      (ok ? "Some pairs can trade at this amount." : "BELOW the minimum: the bot will skip every entry.");
+    $("#cap-info").style.color = ok ? "" : "var(--bad, #e5484d)";
+  }
+}
+async function rEnv() {
+  if (document.activeElement && document.activeElement.closest && document.activeElement.closest("#env-rows")) return;
+  const d = await api("/api/env");
+  $("#env-rows").replaceChildren(...d.items.map(i => el("div",{class:"row"},[
+    el("code",{text:i.key,style:"min-width:230px"}),
+    el("input",{"data-k":i.key,"data-secret":i.secret?"1":"",type:i.secret?"password":"text",value:i.value,
+      placeholder:i.secret?(i.set?"set - type to replace":"not set"):"",disabled:i.locked,style:"width:340px",autocomplete:"off"}),
+    i.locked?el("span",{class:"mute",text:"server-only"}):""])));
+}
+$("#env-save").onclick = async () => {
+  const m = $("#env-msg"), updates = {};
+  document.querySelectorAll("#env-rows input[data-k]:not([disabled])").forEach(x => { updates[x.dataset.k] = x.value; });
+  try { const r = await api("/api/env",{method:"POST",body:JSON.stringify({updates})}); m.className="pos";
+    m.textContent = r.changed.length ? "Saved: "+r.changed.join(", ")+". Restart the bot to apply." : "Nothing changed.";
+    document.querySelectorAll("#env-rows input[data-secret='1']").forEach(x=>x.value=""); }
+  catch(e) { m.className="neg"; m.textContent=e.message; }
+};
+$("#env-add").onclick = async () => {
+  const k = $("#env-nk").value.trim().toUpperCase(), m = $("#env-msg");
+  try { await api("/api/env",{method:"POST",body:JSON.stringify({updates:{[k]:$("#env-nv").value}})}); $("#env-nk").value=$("#env-nv").value=""; m.className="pos"; m.textContent="Added "+k+". Restart the bot to apply."; rEnv(); }
+  catch(e) { m.className="neg"; m.textContent=e.message; }
+};
 async function rControl() {
+  rCapital().catch(()=>{});
   const d = await api("/api/overview"), b = d.bot;
   $("#ctl-status").replaceChildren(el("span",{class:"pill "+(b.running?"good":"bad")},[el("span",{class:"dot"}),b.running?"running pid "+b.pid:"stopped"]),
     el("span",{class:"pill "+(b.kill_file_present?"bad":""),text:b.kill_file_present?"kill file present":"no kill file"}), el("span",{class:"pill",text:"heartbeat "+(b.heartbeat_age_s!=null?b.heartbeat_age_s+"s":"-")}));
 }
 async function rConfig() { $("#cfg").textContent = (await api("/api/config")).yaml || "(config/fx_trend.yaml not found)"; }
 
-const RENDER = {overview:rOverview,positions:rPositions,trades:rTrades,signals:rSignals,analysis:rAnalysis,predictive:rPredictive,backtest:rBacktest,costs:rCosts,logs:rLogs,control:rControl,config:rConfig};
+const RENDER = {overview:rOverview,positions:rPositions,trades:rTrades,signals:rSignals,analysis:rAnalysis,predictive:rPredictive,backtest:rBacktest,costs:rCosts,logs:rLogs,control:rControl,env:rEnv,config:rConfig};
 async function refresh() {
   try { if (TAB==="overview") await rOverview(); else { await rOverview(); await RENDER[TAB](); } paintIcons(); $("#p-ref").textContent = "updated "+new Date().toLocaleTimeString(); }
   catch (e) { if (e.message!=="auth") $("#p-ref").textContent = "error: "+e.message; }
@@ -638,6 +698,11 @@ $("#tr-pair").onchange = drawTrades;
 ["lg-file","lg-level","lg-n"].forEach(i => $("#"+i).onchange = rLogs); $("#lg-q").oninput = () => { clearTimeout(window._lq); window._lq = setTimeout(rLogs,300); };
 setInterval(() => { if (TAB==="logs" && $("#lg-auto").checked && TOKEN) rLogs().catch(()=>{}); }, 5000);
 window.addEventListener("resize", () => { clearTimeout(window._rs); window._rs = setTimeout(refresh,200); });
+$("#cap-save").onclick = async () => {
+  const m = $("#cap-msg"), amount = parseFloat($("#cap-amt").value||"0"), r = $("#cap-risk").value;
+  try { await api("/api/capital",{method:"POST",body:JSON.stringify({amount,risk_pct:r?parseFloat(r):null})}); m.className="pos"; m.textContent="Saved. Applies from the next entry."; rCapital(); }
+  catch(e) { m.className="neg"; m.textContent=e.message; }
+};
 document.querySelectorAll("#t-control button[data-a]").forEach(b => b.onclick = async () => {
   const action = b.dataset.a, mode = b.dataset.m || "dry_run"; let confirm = "";
   if (mode==="orders") { confirm = prompt('This lets the bot place REAL ORDERS (demo accounts only). Type SEND ORDERS to confirm:')||""; if (!confirm) return; }

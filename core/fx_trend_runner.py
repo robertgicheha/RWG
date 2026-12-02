@@ -75,6 +75,7 @@ class RunnerConfig:
     exit_spread_wait_hours: float = 3.0   # a signal exit waits this long for the spread, then closes anyway
     pair_lag_wait_minutes: float = 120.0  # wait this long for every pair's new daily bar
     breaker_reset_file: str = "data/fx_trend.RESET_BREAKER"
+    trading_capital_file: str = "data/fx_trend_trading_capital.json"   # written by the dashboard
     max_spread_pips: float = 3.0
     max_lots_per_order: float = 1.0
     reinvest_pct: float = 100.0      # % of profit above starting capital that is reinvested in sizing
@@ -90,6 +91,24 @@ def _load(path: Path) -> dict:
         return json.loads(path.read_text())
     except Exception:
         return {}
+
+
+def load_trading_limits(path: Path) -> tuple[float, float | None]:
+    """(trading capital cap, risk_pct override) set from the dashboard. (0, None) = no override.
+    Read on every cycle so a change applies at the next entry without a restart. Bad values
+    are ignored rather than trusted."""
+    d = _load(path)
+    try:
+        cap = float(d.get("amount") or 0.0)
+    except (TypeError, ValueError):
+        cap = 0.0
+    try:
+        risk = float(d["risk_pct"]) if d.get("risk_pct") else None
+    except (TypeError, ValueError):
+        risk = None
+    cap = cap if cap == cap and cap > 0 else 0.0
+    risk = risk if risk is not None and 0 < risk <= 5 else None
+    return cap, risk
 
 
 def _load_state(path: Path, attempts: int = 5) -> dict:
@@ -439,6 +458,9 @@ class FxTrendRunner:
             state["starting_capital"] = cfg.starting_capital or equity
             self._event("capital", f"starting capital set to {state['starting_capital']:.2f}")
         size_eq = sizing_equity(equity, state["starting_capital"], cfg.reinvest_pct)
+        cap_amount, risk_override = load_trading_limits(self.base / cfg.trading_capital_file)
+        if cap_amount:
+            size_eq = min(size_eq, cap_amount)     # the bot never sizes trades off more than this
         iso = now.isocalendar()
         wk = f"{iso.year}-W{iso.week:02d}"
         if state.get("week") != wk:
@@ -473,7 +495,7 @@ class FxTrendRunner:
                 waiting.add("trade history")
         if why_halted is None:
             why_halted = self.entry_hold      # set by the auto-retrainer
-        risk_pct = p.risk_pct * risk_multiplier(streak, limits)
+        risk_pct = (risk_override or p.risk_pct) * risk_multiplier(streak, limits)
         halted = why_halted is not None
         self._halted = halted
         if halted and why_halted != self._halt_msg:
